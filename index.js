@@ -325,6 +325,46 @@ app.get("/api/menu-items", async (req, res) => {
   }
 });
 
+// Get Single Menu Item (Authenticated)
+app.get("/api/menu-items/:id", verifyToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    const menuItem = await menuItemsCollection.findOne({
+      _id: new ObjectId(id),
+      status: "Approved",
+      isAvailable: true,
+    });
+
+    if (!menuItem) {
+      return res.status(404).send({
+        success: false,
+        message: "Menu item not found or unavailable.",
+      });
+    }
+
+    res.status(200).send({
+      success: true,
+      message: "Menu item retrieved successfully.",
+      menuItem,
+    });
+  } catch (error) {
+    console.error("Get single menu item error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Something went wrong while retrieving the menu item.",
+    });
+  }
+});
+
 // Update Menu Item Availability API
 app.patch(
   "/api/vendor/menu-items/:id/availability",
