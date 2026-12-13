@@ -3,6 +3,7 @@ import cors from "cors";
 import "dotenv/config";
 import { MongoClient } from "mongodb";
 import multer from "multer";
+import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -27,6 +28,58 @@ const upload = multer({
 //MiddleWare
 app.use(express.json());
 app.use(cors());
+
+// Better Auth JWT Configuration
+const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL;
+const JWKS = createRemoteJWKSet(new URL(`${BETTER_AUTH_URL}/api/auth/jwks`));
+
+// Authentication Middleware
+const verifyToken = async (req, res, next) => {
+  try {
+    const authorization = req.headers.authorization;
+
+    if (!authorization || !authorization.startsWith("Bearer ")) {
+      return res.status(401).send({
+        success: false,
+        message: "Unauthorized. Please sign in.",
+      });
+    }
+
+    const token = authorization.split(" ")[1];
+
+    const { payload } = await jwtVerify(token, JWKS, {
+      issuer: BETTER_AUTH_URL,
+      audience: BETTER_AUTH_URL,
+    });
+
+    req.user = {
+      id: payload.id || payload.sub,
+      email: payload.email,
+      role: payload.role,
+    };
+
+    next();
+  } catch (error) {
+    return res.status(401).send({
+      success: false,
+      message: "Invalid or expired authentication token.",
+    });
+  }
+};
+
+// Role Authorization Middleware
+const verifyRole = (role) => {
+  return (req, res, next) => {
+    if (req.user.role !== role) {
+      return res.status(403).send({
+        success: false,
+        message: "Access denied. You don't have permission.",
+      });
+    }
+
+    next();
+  };
+};
 
 //MongoDB Connection
 const client = new MongoClient(
