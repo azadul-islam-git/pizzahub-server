@@ -96,6 +96,7 @@ export async function connectToMongoDB() {
 }
 const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("pizzahub");
+const menuItemsCollection = database.collection("menuItems");
 
 app.get("/", (req, res) => {
   res.send("welcome to pizzahub server");
@@ -154,6 +155,77 @@ app.post("/api/upload-image", upload.single("image"), async (req, res) => {
     });
   }
 });
+
+// Create Menu Item API
+app.post(
+  "/api/menu-items",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const { name, category, description, price, location, imageUrl } =
+        req.body;
+
+      // Validate required fields
+      if (
+        !name?.trim() ||
+        !category?.trim() ||
+        !description?.trim() ||
+        !location?.trim() ||
+        !imageUrl?.trim() ||
+        price === undefined ||
+        price === null ||
+        price === ""
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide all required fields.",
+        });
+      }
+
+      const itemPrice = Number(price);
+
+      if (!Number.isFinite(itemPrice) || itemPrice <= 0) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid price.",
+        });
+      }
+
+      const newMenuItem = {
+        name: name.trim(),
+        category: category.trim(),
+        description: description.trim(),
+        price: itemPrice,
+        location: location.trim(),
+        imageUrl: imageUrl.trim(),
+
+        // Vendor identity comes from the verified JWT
+        vendorId: req.user.id,
+        vendorEmail: req.user.email,
+
+        status: "Pending",
+        isAvailable: true,
+        createdAt: new Date(),
+      };
+
+      const result = await menuItemsCollection.insertOne(newMenuItem);
+
+      res.status(201).send({
+        success: true,
+        message: "Menu item submitted successfully for approval.",
+        insertedId: result.insertedId,
+      });
+    } catch (error) {
+      console.error("Menu item creation error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while creating the menu item.",
+      });
+    }
+  },
+);
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
