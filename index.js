@@ -1,7 +1,7 @@
 import express from "express";
 import cors from "cors";
 import "dotenv/config";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
@@ -222,6 +222,90 @@ app.post(
       res.status(500).send({
         success: false,
         message: "Something went wrong while creating the menu item.",
+      });
+    }
+  },
+);
+
+// Get Vendor's Menu Items API
+app.get(
+  "/api/vendor/menu-items",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const menuItems = await menuItemsCollection
+        .find({ vendorId: req.user.id })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.send({
+        success: true,
+        message: "Menu items retrieved successfully.",
+        menuItems,
+      });
+    } catch (error) {
+      console.error("Get vendor menu items error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving menu items.",
+      });
+    }
+  },
+);
+
+// Update Menu Item Availability API
+app.patch(
+  "/api/vendor/menu-items/:id/availability",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const filter = {
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+        status: "Approved",
+      };
+
+      const menuItem = await menuItemsCollection.findOne(filter);
+
+      if (!menuItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Approved menu item not found.",
+        });
+      }
+
+      const updatedAvailability = !menuItem.isAvailable;
+
+      await menuItemsCollection.updateOne(filter, {
+        $set: {
+          isAvailable: updatedAvailability,
+          updatedAt: new Date(),
+        },
+      });
+
+      res.send({
+        success: true,
+        message: "Menu item availability updated successfully.",
+        isAvailable: updatedAvailability,
+      });
+    } catch (error) {
+      console.error("Update availability error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while updating availability.",
       });
     }
   },
