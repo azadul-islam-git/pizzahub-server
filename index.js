@@ -311,6 +311,122 @@ app.patch(
   },
 );
 
+// Update Menu Item
+app.patch(
+  "/api/vendor/menu-items/:id",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { name, category, description, price, location } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      if (
+        !name?.trim() ||
+        !category?.trim() ||
+        !description?.trim() ||
+        !location?.trim() ||
+        price === undefined ||
+        price === null ||
+        price === "" ||
+        !Number.isFinite(Number(price)) ||
+        Number(price) <= 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please provide valid menu item details.",
+        });
+      }
+
+      const result = await menuItemsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+        },
+        {
+          $set: {
+            name: name.trim(),
+            category: category.trim(),
+            description: description.trim(),
+            price: Number(price),
+            location: location.trim(),
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found or you are not authorized to edit it.",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "Menu item updated successfully.",
+      });
+    } catch (error) {
+      res.status(500).json({
+        success: false,
+        message: "Failed to update menu item.",
+      });
+    }
+  },
+);
+
+// Delete Menu Item API
+app.delete(
+  "/api/vendor/menu-items/:id",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const filter = {
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      };
+
+      const result = await menuItemsCollection.deleteOne(filter);
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found or access denied.",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete menu item error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while deleting the menu item.",
+      });
+    }
+  },
+);
+
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
