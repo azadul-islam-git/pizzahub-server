@@ -255,6 +255,76 @@ app.get(
   },
 );
 
+// Get All Approved and Available Menu Items (Public API)
+app.get("/api/menu-items", async (req, res) => {
+  try {
+    const { search, category, location, sort } = req.query;
+
+    // Build the database filter
+    const filter = {
+      status: "Approved",
+      isAvailable: true,
+    };
+
+    // Search by item name
+    if (typeof search === "string" && search.trim()) {
+      const escapedSearch = search
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      filter.name = {
+        $regex: escapedSearch,
+        $options: "i",
+      };
+    }
+
+    // Filter by category
+    if (typeof category === "string" && category.trim()) {
+      filter.category = category.trim();
+    }
+
+    // Filter by location
+    if (typeof location === "string" && location.trim()) {
+      const escapedLocation = location
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      filter.location = {
+        $regex: escapedLocation,
+        $options: "i",
+      };
+    }
+
+    // Price sorting
+    let sortOption = { createdAt: -1 };
+
+    if (sort === "asc") {
+      sortOption = { price: 1 };
+    } else if (sort === "desc") {
+      sortOption = { price: -1 };
+    }
+
+    const menuItems = await menuItemsCollection
+      .find(filter)
+      .sort(sortOption)
+      .toArray();
+
+    res.status(200).send({
+      success: true,
+      message: "Menu items retrieved successfully.",
+      totalItems: menuItems.length,
+      menuItems,
+    });
+  } catch (error) {
+    console.error("Get public menu items error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Something went wrong while retrieving menu items.",
+    });
+  }
+});
+
 // Update Menu Item Availability API
 app.patch(
   "/api/vendor/menu-items/:id/availability",
