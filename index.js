@@ -544,6 +544,120 @@ app.get(
   },
 );
 
+// Cancel Customer Order
+app.patch(
+  "/api/customer/orders/:id/cancel",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const customerId = req.user.id;
+
+      // Validate order ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      // Cancel only the customer's own Pending order
+      const result = await ordersCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          customerId,
+          status: "Pending",
+        },
+        {
+          $set: {
+            status: "Cancelled",
+            cancelledAt: new Date(),
+          },
+        },
+      );
+
+      if (result.matchedCount === 0) {
+        const order = await ordersCollection.findOne({
+          _id: new ObjectId(id),
+          customerId,
+        });
+
+        if (!order) {
+          return res.status(404).send({
+            success: false,
+            message: "Order not found.",
+          });
+        }
+
+        return res.status(400).send({
+          success: false,
+          message: "Only pending orders can be cancelled.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Your order has been cancelled successfully.",
+      });
+    } catch (error) {
+      console.error("Cancel customer order error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while cancelling your order.",
+      });
+    }
+  },
+);
+
+// Customer Dashboard
+app.get(
+  "/api/customer/dashboard",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const customerId = req.user.id;
+
+      const [totalOrders, pendingOrders, acceptedOrders, rejectedOrders] =
+        await Promise.all([
+          ordersCollection.countDocuments({ customerId }),
+          ordersCollection.countDocuments({
+            customerId,
+            status: "Pending",
+          }),
+          ordersCollection.countDocuments({
+            customerId,
+            status: "Accepted",
+          }),
+          ordersCollection.countDocuments({
+            customerId,
+            status: "Rejected",
+          }),
+        ]);
+
+      res.status(200).send({
+        success: true,
+        message: "Customer dashboard data retrieved successfully.",
+        statistics: {
+          totalOrders,
+          pendingOrders,
+          acceptedOrders,
+          rejectedOrders,
+        },
+      });
+    } catch (error) {
+      console.error("Get customer dashboard error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving dashboard data.",
+      });
+    }
+  },
+);
+
 // Update Menu Item Availability API
 app.patch(
   "/api/vendor/menu-items/:id/availability",
