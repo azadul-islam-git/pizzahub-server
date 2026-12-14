@@ -395,11 +395,23 @@ app.post(
       }
 
       // Validate delivery date
-      const selectedDate = new Date(`${deliveryDate}T00:00:00`);
+      const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+      if (!datePattern.test(deliveryDate)) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid delivery date.",
+        });
+      }
+
+      const [year, month, day] = deliveryDate.split("-").map(Number);
+
+      const selectedDate = new Date(year, month - 1, day);
 
       if (
-        Number.isNaN(selectedDate.getTime()) ||
-        selectedDate.toISOString().slice(0, 10) !== deliveryDate
+        selectedDate.getFullYear() !== year ||
+        selectedDate.getMonth() !== month - 1 ||
+        selectedDate.getDate() !== day
       ) {
         return res.status(400).send({
           success: false,
@@ -407,10 +419,14 @@ app.post(
         });
       }
 
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      // Compare calendar dates using Bangladesh time
+      const today = new Date(
+        new Date().toLocaleDateString("en-CA", {
+          timeZone: "Asia/Dhaka",
+        }),
+      );
 
-      if (selectedDate < today) {
+      if (deliveryDate < today.toLocaleDateString("en-CA")) {
         return res.status(400).send({
           success: false,
           message: "Delivery date cannot be in the past.",
@@ -492,6 +508,37 @@ app.post(
       res.status(500).send({
         success: false,
         message: "Something went wrong while placing your order.",
+      });
+    }
+  },
+);
+
+// Get Customer Orders
+app.get(
+  "/api/customer/orders",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const customerId = req.user.id;
+
+      const orders = await ordersCollection
+        .find({ customerId })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        message: "Customer orders retrieved successfully.",
+        totalOrders: orders.length,
+        orders,
+      });
+    } catch (error) {
+      console.error("Get customer orders error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving your orders.",
       });
     }
   },
