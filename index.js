@@ -97,6 +97,7 @@ export async function connectToMongoDB() {
 const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("pizzahub");
 const menuItemsCollection = database.collection("menuItems");
+const ordersCollection = database.collection("orders");
 
 app.get("/", (req, res) => {
   res.send("welcome to pizzahub server");
@@ -364,6 +365,137 @@ app.get("/api/menu-items/:id", verifyToken, async (req, res) => {
     });
   }
 });
+
+// Create Customer Order
+app.post(
+  "/api/orders",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const { menuItemId, deliveryDate, deliveryAddress, message } = req.body;
+
+      const customerId = req.user.id;
+      const customerEmail = req.user.email;
+
+      // Validate required fields
+      if (!menuItemId || !deliveryDate || !deliveryAddress?.trim()) {
+        return res.status(400).send({
+          success: false,
+          message: "Menu item, delivery date, and address are required.",
+        });
+      }
+
+      // Validate menu item ID
+      if (!ObjectId.isValid(menuItemId)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      // Validate delivery date
+      const selectedDate = new Date(`${deliveryDate}T00:00:00`);
+
+      if (
+        Number.isNaN(selectedDate.getTime()) ||
+        selectedDate.toISOString().slice(0, 10) !== deliveryDate
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid delivery date.",
+        });
+      }
+
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      if (selectedDate < today) {
+        return res.status(400).send({
+          success: false,
+          message: "Delivery date cannot be in the past.",
+        });
+      }
+
+      // Find approved and available menu item
+      const menuItem = await menuItemsCollection.findOne({
+        _id: new ObjectId(menuItemId),
+        status: "Approved",
+        isAvailable: true,
+      });
+
+      if (!menuItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found or unavailable.",
+        });
+      }
+
+      // Prevent ordering own menu item
+      if (menuItem.vendorId === customerId) {
+        return res.status(403).send({
+          success: false,
+          message: "You cannot order your own menu item.",
+        });
+      }
+
+      // Prevent duplicate active orders
+      const existingOrder = await ordersCollection.findOne({
+        customerId,
+        menuItemId,
+        deliveryDate,
+        status: { $in: ["Pending", "Accepted"] },
+      });
+
+      if (existingOrder) {
+        return res.status(409).send({
+          success: false,
+          message:
+            "You already have an active order for this item on this date.",
+        });
+      }
+
+      // Create order document
+      const newOrder = {
+        customerId,
+        customerEmail,
+
+        vendorId: menuItem.vendorId,
+        vendorEmail: menuItem.vendorEmail,
+
+        menuItemId,
+        menuItem: {
+          name: menuItem.name,
+          category: menuItem.category,
+          price: menuItem.price,
+          imageUrl: menuItem.imageUrl,
+        },
+
+        deliveryDate,
+        deliveryAddress: deliveryAddress.trim(),
+        message: message?.trim() || "",
+
+        status: "Pending",
+        createdAt: new Date(),
+      };
+
+      const result = await ordersCollection.insertOne(newOrder);
+
+      res.status(201).send({
+        success: true,
+        message: "Your order has been placed successfully.",
+        orderId: result.insertedId,
+      });
+    } catch (error) {
+      console.error("Create order error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while placing your order.",
+      });
+    }
+  },
+);
 
 // Update Menu Item Availability API
 app.patch(
