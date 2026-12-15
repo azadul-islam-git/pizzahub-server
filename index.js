@@ -52,14 +52,45 @@ const verifyToken = async (req, res, next) => {
       audience: BETTER_AUTH_URL,
     });
 
+    const userId = payload.id || payload.sub;
+
+    if (!userId || !ObjectId.isValid(userId)) {
+      return res.status(401).send({
+        success: false,
+        message: "Invalid user authentication.",
+      });
+    }
+
+    // Check the latest user information from MongoDB
+    const user = await usersCollection.findOne({
+      _id: new ObjectId(userId),
+    });
+
+    if (!user) {
+      return res.status(401).send({
+        success: false,
+        message: "User account not found.",
+      });
+    }
+
+    if (user.isBlocked === true) {
+      return res.status(403).send({
+        success: false,
+        message:
+          "Your account has been blocked. Please contact the administrator.",
+      });
+    }
+
     req.user = {
-      id: payload.id || payload.sub,
-      email: payload.email,
-      role: payload.role,
+      id: userId,
+      email: user.email,
+      role: user.role,
     };
 
     next();
   } catch (error) {
+    console.error("Authentication error:", error);
+
     return res.status(401).send({
       success: false,
       message: "Invalid or expired authentication token.",
@@ -98,10 +129,407 @@ const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("pizzahub");
 const menuItemsCollection = database.collection("menuItems");
 const ordersCollection = database.collection("orders");
+const usersCollection = database.collection("user");
 
 app.get("/", (req, res) => {
   res.send("welcome to pizzahub server");
 });
+
+// Admin Dashboard Statistics API
+app.get(
+  "/api/admin/dashboard-stats",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const [
+        totalUsers,
+        totalVendors,
+        totalCustomers,
+        totalMenuItems,
+        pendingMenuItems,
+      ] = await Promise.all([
+        usersCollection.countDocuments(),
+
+        usersCollection.countDocuments({
+          role: "vendor",
+        }),
+
+        usersCollection.countDocuments({
+          role: "customer",
+        }),
+
+        menuItemsCollection.countDocuments(),
+
+        menuItemsCollection.countDocuments({
+          status: "Pending",
+        }),
+      ]);
+
+      res.status(200).send({
+        success: true,
+        message: "Admin dashboard statistics retrieved successfully.",
+        statistics: {
+          totalUsers,
+          totalVendors,
+          totalCustomers,
+          totalMenuItems,
+          pendingMenuItems,
+          totalTransactions: 0,
+        },
+      });
+    } catch (error) {
+      console.error("Get admin dashboard statistics error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving dashboard statistics.",
+      });
+    }
+  },
+);
+
+// Get all Users for admin
+app.get(
+  "/api/admin/users",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const { search, role } = req.query;
+
+      const filter = {
+        role: { $in: ["customer", "vendor"] },
+      };
+
+      // Search by name or email
+      if (typeof search === "string" && search.trim()) {
+        const escapedSearch = search
+          .trim()
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+        filter.$or = [
+          { name: { $regex: escapedSearch, $options: "i" } },
+          { email: { $regex: escapedSearch, $options: "i" } },
+        ];
+      }
+
+      // Filter by role
+      if (["customer", "vendor"].includes(role)) {
+        filter.role = role;
+      }
+
+      const users = await usersCollection
+        .find(filter)
+        .project({
+          name: 1,
+          email: 1,
+          image: 1,
+          role: 1,
+          isBlocked: 1,
+          createdAt: 1,
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        message: "Users retrieved successfully.",
+        totalUsers: users.length,
+        users: users.map((user) => ({
+          ...user,
+          _id: user._id.toString(),
+          isBlocked: user.isBlocked === true,
+        })),
+      });
+    } catch (error) {
+      console.error("Get admin users error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving users.",
+      });
+    }
+  },
+);
+
+// Admin manage menu
+app.get(
+  "/api/admin/menu-items",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      // Retrieve every menu item, newest first
+      const menuItems = await menuItemsCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      // Collect vendor emails
+      const vendorEmails = [
+        ...new Set(menuItems.map((item) => item.vendorEmail).filter(Boolean)),
+      ];
+
+      // Retrieve vendor information
+      const vendors = await usersCollection
+        .find({ email: { $in: vendorEmails } })
+        .toArray();
+
+      // Match each menu item with its vendor
+      const vendorMap = new Map(
+        vendors.map((vendor) => [vendor.email, vendor]),
+      );
+
+      const formattedItems = menuItems.map((item) => {
+        const vendor = vendorMap.get(item.vendorEmail);
+
+        return {
+          ...item,
+          _id: item._id.toString(),
+          vendorName:
+            vendor?.businessName ||
+            vendor?.name ||
+            item.vendorEmail ||
+            "Unknown Vendor",
+          isAvailable: item.isAvailable ?? true,
+        };
+      });
+
+      res.status(200).send({
+        success: true,
+        totalItems: formattedItems.length,
+        menuItems: formattedItems,
+      });
+    } catch (error) {
+      console.error("Admin get menu items error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving menu items.",
+      });
+    }
+  },
+);
+
+// admin manage menu active
+app.patch(
+  "/api/admin/menu-items/:id/status",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status, isAvailable } = req.body;
+
+      // Validate MongoDB ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      // Validate approval status
+      if (status !== undefined) {
+        if (!["Approved", "Rejected"].includes(status)) {
+          return res.status(400).send({
+            success: false,
+            message: "Invalid menu item status.",
+          });
+        }
+      }
+
+      // Validate availability
+      if (isAvailable !== undefined && typeof isAvailable !== "boolean") {
+        return res.status(400).send({
+          success: false,
+          message: "Availability must be a boolean value.",
+        });
+      }
+
+      // Require exactly one update field
+      const hasStatus = status !== undefined;
+      const hasAvailability = isAvailable !== undefined;
+
+      if (hasStatus === hasAvailability) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide either status or isAvailable.",
+        });
+      }
+
+      const itemId = new ObjectId(id);
+
+      const existingItem = await menuItemsCollection.findOne({
+        _id: itemId,
+      });
+
+      if (!existingItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      // Only pending items can be approved or rejected
+      if (hasStatus && existingItem.status !== "Pending") {
+        return res.status(400).send({
+          success: false,
+          message: "Only pending menu items can be reviewed.",
+        });
+      }
+
+      // Only approved items can be activated or deactivated
+      if (hasAvailability && existingItem.status !== "Approved") {
+        return res.status(400).send({
+          success: false,
+          message: "Only approved menu items can change availability.",
+        });
+      }
+
+      const updateData = {
+        updatedAt: new Date(),
+      };
+
+      if (hasStatus) {
+        updateData.status = status;
+      }
+
+      if (hasAvailability) {
+        updateData.isAvailable = isAvailable;
+      }
+
+      await menuItemsCollection.updateOne(
+        { _id: itemId },
+        { $set: updateData },
+      );
+
+      const updatedItem = await menuItemsCollection.findOne({
+        _id: itemId,
+      });
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item updated successfully.",
+        menuItem: updatedItem,
+      });
+    } catch (error) {
+      console.error("Admin update menu item error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while updating the menu item.",
+      });
+    }
+  },
+);
+
+// Delete menu by admin
+app.delete(
+  "/api/admin/menu-items/:id",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      // Validate MongoDB ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const result = await menuItemsCollection.deleteOne({
+        _id: new ObjectId(id),
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Admin delete menu item error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while deleting the menu item.",
+      });
+    }
+  },
+);
+
+// Block or Unblock user
+app.patch(
+  "/api/admin/users/:id/status",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { isBlocked } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid user ID.",
+        });
+      }
+
+      if (typeof isBlocked !== "boolean") {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid blocking status.",
+        });
+      }
+
+      const filter = {
+        _id: new ObjectId(id),
+        role: { $in: ["customer", "vendor"] },
+      };
+
+      const user = await usersCollection.findOne(filter);
+
+      if (!user) {
+        return res.status(404).send({
+          success: false,
+          message: "User not found.",
+        });
+      }
+
+      await usersCollection.updateOne(filter, {
+        $set: {
+          isBlocked,
+          updatedAt: new Date(),
+        },
+      });
+
+      res.status(200).send({
+        success: true,
+        message: isBlocked
+          ? "User blocked successfully."
+          : "User unblocked successfully.",
+        isBlocked,
+      });
+    } catch (error) {
+      console.error("Update user blocking status error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while updating user status.",
+      });
+    }
+  },
+);
 
 // ImgBB Image Upload API
 app.post("/api/upload-image", upload.single("image"), async (req, res) => {
@@ -780,6 +1208,109 @@ app.patch(
       res.status(500).json({
         success: false,
         message: "Failed to update menu item.",
+      });
+    }
+  },
+);
+
+//Get all customer orders for the logged-in vendor
+app.get(
+  "/api/vendor/orders",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const vendorId = req.user.id;
+
+      const orders = await ordersCollection
+        .find({ vendorId })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        message: "Vendor orders retrieved successfully.",
+        totalOrders: orders.length,
+        orders,
+      });
+    } catch (error) {
+      console.error("Get vendor orders error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while retrieving vendor orders.",
+      });
+    }
+  },
+);
+
+//change status (pending to accept or reject)
+app.patch(
+  "/api/vendor/orders/:id/status",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      if (!["Accepted", "Rejected"].includes(status)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid order status.",
+        });
+      }
+
+      const result = await ordersCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+          status: "Pending",
+        },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      if (result.matchedCount === 0) {
+        const existingOrder = await ordersCollection.findOne({
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+        });
+
+        if (!existingOrder) {
+          return res.status(404).send({
+            success: false,
+            message: "Order not found.",
+          });
+        }
+
+        return res.status(400).send({
+          success: false,
+          message: "This order has already been processed.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: `Order ${status.toLowerCase()} successfully.`,
+      });
+    } catch (error) {
+      console.error("Update vendor order status error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Something went wrong while updating the order.",
       });
     }
   },
