@@ -4,9 +4,11 @@ import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import Stripe from "stripe";
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 // Image Upload Configuration
 const storage = multer.memoryStorage();
@@ -26,8 +28,196 @@ const upload = multer({
 });
 
 //MiddleWare
-app.use(express.json());
 app.use(cors());
+
+// stripe webhook
+app.post(
+  "/api/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    const signature = req.headers["stripe-signature"];
+
+    let event;
+
+    // 1. Verify Stripe's webhook signature
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET,
+      );
+    } catch (error) {
+      console.error("Stripe webhook signature error:", error.message);
+
+      return res.status(400).send({
+        success: false,
+        message: "Invalid Stripe webhook signature.",
+      });
+    }
+
+    try {
+      // Handle only successful Checkout payments
+      if (
+        event.type !== "checkout.session.completed" &&
+        event.type !== "checkout.session.async_payment_succeeded"
+      ) {
+        return res.send({ received: true });
+      }
+
+      const session = event.data.object;
+
+      // 2. Verify Checkout Session information
+      if (
+        session.mode !== "payment" ||
+        session.status !== "complete" ||
+        session.amount_total !== 1000 ||
+        session.currency !== "usd" ||
+        session.metadata?.plan !== "premium"
+      ) {
+        console.error("Invalid Premium Checkout Session:", session.id);
+
+        return res.status(400).send({
+          success: false,
+          message: "Invalid Premium payment information.",
+        });
+      }
+
+      // Wait for confirmed payment
+      if (session.payment_status !== "paid") {
+        return res.send({ received: true });
+      }
+
+      const vendorId = session.metadata?.vendorId;
+
+      if (!vendorId || !ObjectId.isValid(vendorId)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid vendor information.",
+        });
+      }
+
+      // 3. Verify the actual Stripe Price ID
+      const lineItems = await stripe.checkout.sessions.listLineItems(
+        session.id,
+        { limit: 10 },
+      );
+
+      if (
+        lineItems.data.length !== 1 ||
+        lineItems.data[0].quantity !== 1 ||
+        lineItems.data[0].price?.id !== process.env.STRIPE_PRICE_ID
+      ) {
+        console.error("Invalid Premium Price ID:", session.id);
+
+        return res.status(400).send({
+          success: false,
+          message: "Incorrect Premium product or price.",
+        });
+      }
+
+      // 4. Update vendor and transaction atomically
+      const mongoSession = client.startSession();
+
+      let alreadyProcessed = false;
+
+      try {
+        await mongoSession.withTransaction(async () => {
+          alreadyProcessed = false;
+
+          const transaction = await transactionsCollection.findOne(
+            {
+              stripeSessionId: session.id,
+              vendorId,
+            },
+            { session: mongoSession },
+          );
+
+          if (!transaction) {
+            throw new Error("Matching transaction not found.");
+          }
+
+          // Prevent duplicate processing
+          if (transaction.status === "paid") {
+            alreadyProcessed = true;
+            return;
+          }
+
+          if (
+            transaction.status !== "pending" ||
+            transaction.plan !== "premium" ||
+            transaction.amount !== 10 ||
+            transaction.currency !== "usd"
+          ) {
+            throw new Error("Transaction information does not match.");
+          }
+
+          // Activate Premium
+          const vendorResult = await usersCollection.updateOne(
+            {
+              _id: new ObjectId(vendorId),
+              role: "vendor",
+            },
+            {
+              $set: {
+                subscriptionPlan: "premium",
+                premiumPurchasedAt: new Date(),
+              },
+            },
+            { session: mongoSession },
+          );
+
+          if (vendorResult.matchedCount !== 1) {
+            throw new Error("Vendor account not found.");
+          }
+
+          // Mark transaction as paid
+          const transactionResult = await transactionsCollection.updateOne(
+            {
+              _id: transaction._id,
+              status: "pending",
+            },
+            {
+              $set: {
+                status: "paid",
+                stripePaymentIntentId:
+                  typeof session.payment_intent === "string"
+                    ? session.payment_intent
+                    : session.payment_intent?.id || null,
+                stripeEventId: event.id,
+                paidAt: new Date(),
+              },
+            },
+            { session: mongoSession },
+          );
+
+          if (transactionResult.modifiedCount !== 1) {
+            throw new Error("Could not update transaction.");
+          }
+        });
+
+        if (alreadyProcessed) {
+          console.log("Stripe payment already processed:", session.id);
+        } else {
+          console.log("Premium payment successfully processed:", session.id);
+        }
+      } finally {
+        await mongoSession.endSession();
+      }
+
+      return res.send({ received: true });
+    } catch (error) {
+      console.error("Stripe webhook processing error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Webhook processing failed.",
+      });
+    }
+  },
+);
+
+// Middleware for other
+app.use(express.json());
 
 // Better Auth JWT Configuration
 const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL;
@@ -130,6 +320,7 @@ const database = connectedClient.db("pizzahub");
 const menuItemsCollection = database.collection("menuItems");
 const ordersCollection = database.collection("orders");
 const usersCollection = database.collection("user");
+const transactionsCollection = database.collection("transactions");
 
 app.get("/", (req, res) => {
   res.send("welcome to pizzahub server");
@@ -148,6 +339,7 @@ app.get(
         totalCustomers,
         totalMenuItems,
         pendingMenuItems,
+        totalTransactions,
       ] = await Promise.all([
         usersCollection.countDocuments(),
 
@@ -164,6 +356,8 @@ app.get(
         menuItemsCollection.countDocuments({
           status: "Pending",
         }),
+
+        transactionsCollection.countDocuments(),
       ]);
 
       res.status(200).send({
@@ -175,7 +369,7 @@ app.get(
           totalCustomers,
           totalMenuItems,
           pendingMenuItems,
-          totalTransactions: 0,
+          totalTransactions,
         },
       });
     } catch (error) {
@@ -425,6 +619,49 @@ app.patch(
   },
 );
 
+// Admin trasaction
+app.get(
+  "/api/admin/transactions",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const transactions = await transactionsCollection
+        .find(
+          {},
+          {
+            projection: {
+              vendorId: 1,
+              vendorName: 1,
+              vendorEmail: 1,
+              plan: 1,
+              amount: 1,
+              currency: 1,
+              status: 1,
+              createdAt: 1,
+              paidAt: 1,
+            },
+          },
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      return res.send({
+        success: true,
+        totalTransactions: transactions.length,
+        transactions,
+      });
+    } catch (error) {
+      console.error("Admin transactions error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to retrieve transactions.",
+      });
+    }
+  },
+);
+
 // Delete menu by admin
 app.delete(
   "/api/admin/menu-items/:id",
@@ -621,6 +858,35 @@ app.post(
         });
       }
 
+      // Get the vendor's current plan
+      const vendor = await usersCollection.findOne({
+        _id: new ObjectId(req.user.id),
+        role: "vendor",
+      });
+
+      if (!vendor) {
+        return res.status(404).send({
+          success: false,
+          message: "Vendor not found.",
+        });
+      }
+
+      // Enforce the Free plan's 3-item limit
+      if (vendor.subscriptionPlan !== "premium") {
+        const activeMenuCount = await menuItemsCollection.countDocuments({
+          vendorId: req.user.id,
+          status: { $in: ["Pending", "Approved"] },
+        });
+
+        if (activeMenuCount >= 3) {
+          return res.status(403).send({
+            success: false,
+            message:
+              "Free plan allows a maximum of 3 menu items. Upgrade to Premium to add unlimited menu items.",
+          });
+        }
+      }
+
       const newMenuItem = {
         name: name.trim(),
         category: category.trim(),
@@ -679,6 +945,141 @@ app.get(
       res.status(500).send({
         success: false,
         message: "Something went wrong while retrieving menu items.",
+      });
+    }
+  },
+);
+
+//? stripe api
+app.post(
+  "/api/vendor/create-checkout-session",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      // Get the authenticated vendor
+      const vendor = await usersCollection.findOne({
+        _id: new ObjectId(req.user.id),
+      });
+
+      if (!vendor) {
+        return res.status(404).send({
+          success: false,
+          message: "Vendor not found.",
+        });
+      }
+
+      // Prevent purchasing Premium twice
+      if (vendor.subscriptionPlan === "premium") {
+        return res.status(400).send({
+          success: false,
+          message: "You already have Premium access.",
+        });
+      }
+
+      // Retrieve the price from Stripe
+      const price = await stripe.prices.retrieve(process.env.STRIPE_PRICE_ID);
+
+      if (
+        !price.active ||
+        price.currency !== "usd" ||
+        price.unit_amount !== 1000
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Premium pricing is not configured correctly.",
+        });
+      }
+
+      // Create Stripe Checkout Session
+      const session = await stripe.checkout.sessions.create({
+        mode: "payment",
+
+        line_items: [
+          {
+            price: process.env.STRIPE_PRICE_ID,
+            quantity: 1,
+          },
+        ],
+
+        customer_email: vendor.email,
+
+        metadata: {
+          vendorId: req.user.id,
+          plan: "premium",
+        },
+
+        payment_intent_data: {
+          metadata: {
+            vendorId: req.user.id,
+            plan: "premium",
+          },
+        },
+
+        success_url: `${process.env.BETTER_AUTH_URL}/dashboard/vendor/payment-success?session_id={CHECKOUT_SESSION_ID}`,
+
+        cancel_url: `${process.env.BETTER_AUTH_URL}/dashboard/vendor/payment-cancelled`,
+      });
+
+      // Save pending transaction
+      await transactionsCollection.insertOne({
+        vendorId: req.user.id,
+        vendorEmail: vendor.email,
+        vendorName: vendor.name,
+        plan: "premium",
+        amount: price.unit_amount / 100,
+        currency: price.currency,
+        stripeSessionId: session.id,
+        stripeSubscriptionId: null,
+        status: "pending",
+        createdAt: new Date(),
+      });
+
+      return res.send({
+        success: true,
+        message: "Checkout session created successfully.",
+        checkoutUrl: session.url,
+      });
+    } catch (error) {
+      console.error("Create checkout session error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to create checkout session.",
+      });
+    }
+  },
+);
+
+// premium plan api
+app.get(
+  "/api/vendor/subscription",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const vendor = await usersCollection.findOne(
+        { _id: new ObjectId(req.user.id) },
+        { projection: { subscriptionPlan: 1 } },
+      );
+
+      if (!vendor) {
+        return res.status(404).send({
+          success: false,
+          message: "Vendor not found.",
+        });
+      }
+
+      return res.send({
+        success: true,
+        subscriptionPlan: vendor.subscriptionPlan || "free",
+      });
+    } catch (error) {
+      console.error("Get vendor subscription error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to retrieve subscription information.",
       });
     }
   },
