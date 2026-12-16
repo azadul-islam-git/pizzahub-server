@@ -16,7 +16,7 @@ const storage = multer.memoryStorage();
 const upload = multer({
   storage,
   limits: {
-    fileSize: 10 * 1024 * 1024, // 10 MB
+    fileSize: 5 * 1024 * 1024, // 5 MB
   },
   fileFilter: (req, file, cb) => {
     if (file.mimetype.startsWith("image/")) {
@@ -225,33 +225,47 @@ const JWKS = createRemoteJWKSet(new URL(`${BETTER_AUTH_URL}/api/auth/jwks`));
 
 // Authentication Middleware
 const verifyToken = async (req, res, next) => {
+  const authorization = req.headers.authorization;
+
+  if (!authorization || !authorization.startsWith("Bearer ")) {
+    return res.status(401).send({
+      success: false,
+      message: "Authentication required. Please sign in.",
+    });
+  }
+
+  const token = authorization.slice(7);
+
+  let payload;
+
+  // Step 1: Verify JWT
   try {
-    const authorization = req.headers.authorization;
-
-    if (!authorization || !authorization.startsWith("Bearer ")) {
-      return res.status(401).send({
-        success: false,
-        message: "Unauthorized. Please sign in.",
-      });
-    }
-
-    const token = authorization.split(" ")[1];
-
-    const { payload } = await jwtVerify(token, JWKS, {
+    const result = await jwtVerify(token, JWKS, {
       issuer: BETTER_AUTH_URL,
       audience: BETTER_AUTH_URL,
     });
 
-    const userId = payload.id || payload.sub;
+    payload = result.payload;
+  } catch (error) {
+    console.error("JWT verification error:", error);
 
-    if (!userId || !ObjectId.isValid(userId)) {
-      return res.status(401).send({
-        success: false,
-        message: "Invalid user authentication.",
-      });
-    }
+    return res.status(401).send({
+      success: false,
+      message: "Invalid or expired authentication token.",
+    });
+  }
 
-    // Check the latest user information from MongoDB
+  const userId = payload.id || payload.sub;
+
+  if (!userId || !ObjectId.isValid(userId)) {
+    return res.status(401).send({
+      success: false,
+      message: "Invalid user authentication.",
+    });
+  }
+
+  // Step 2: Find user in MongoDB
+  try {
     const user = await usersCollection.findOne({
       _id: new ObjectId(userId),
     });
@@ -266,8 +280,7 @@ const verifyToken = async (req, res, next) => {
     if (user.isBlocked === true) {
       return res.status(403).send({
         success: false,
-        message:
-          "Your account has been blocked. Please contact the administrator.",
+        message: "Your account has been blocked.",
       });
     }
 
@@ -277,13 +290,13 @@ const verifyToken = async (req, res, next) => {
       role: user.role,
     };
 
-    next();
+    return next();
   } catch (error) {
-    console.error("Authentication error:", error);
+    console.error("User authentication lookup error:", error);
 
-    return res.status(401).send({
+    return res.status(500).send({
       success: false,
-      message: "Invalid or expired authentication token.",
+      message: "Unable to verify your account right now. Please try again.",
     });
   }
 };
@@ -769,58 +782,64 @@ app.patch(
 );
 
 // ImgBB Image Upload API
-app.post("/api/upload-image", upload.single("image"), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).send({
+app.post(
+  "/api/upload-image",
+  verifyToken,
+  verifyRole("vendor"),
+  upload.single("image"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).send({
+          success: false,
+          message: "Please select an image.",
+        });
+      }
+
+      if (!process.env.IMGBB_API_KEY) {
+        return res.status(500).send({
+          success: false,
+          message: "Image upload configuration is missing.",
+        });
+      }
+
+      const imageBase64 = req.file.buffer.toString("base64");
+
+      const formData = new URLSearchParams();
+      formData.append("image", imageBase64);
+
+      const response = await fetch(
+        `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
+        {
+          method: "POST",
+          body: formData,
+        },
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || !result.success) {
+        return res.status(400).send({
+          success: false,
+          message: "Image upload failed.",
+        });
+      }
+
+      res.send({
+        success: true,
+        message: "Image uploaded successfully.",
+        imageUrl: result.data.url,
+      });
+    } catch (error) {
+      console.error("Image upload error:", error);
+
+      res.status(500).send({
         success: false,
-        message: "Please select an image.",
+        message: "Something went wrong while uploading the image.",
       });
     }
-
-    if (!process.env.IMGBB_API_KEY) {
-      return res.status(500).send({
-        success: false,
-        message: "Image upload configuration is missing.",
-      });
-    }
-
-    const imageBase64 = req.file.buffer.toString("base64");
-
-    const formData = new URLSearchParams();
-    formData.append("image", imageBase64);
-
-    const response = await fetch(
-      `https://api.imgbb.com/1/upload?key=${process.env.IMGBB_API_KEY}`,
-      {
-        method: "POST",
-        body: formData,
-      },
-    );
-
-    const result = await response.json();
-
-    if (!response.ok || !result.success) {
-      return res.status(400).send({
-        success: false,
-        message: "Image upload failed.",
-      });
-    }
-
-    res.send({
-      success: true,
-      message: "Image uploaded successfully.",
-      imageUrl: result.data.url,
-    });
-  } catch (error) {
-    console.error("Image upload error:", error);
-
-    res.status(500).send({
-      success: false,
-      message: "Something went wrong while uploading the image.",
-    });
-  }
-});
+  },
+);
 
 // Create Menu Item API
 app.post(
@@ -1155,6 +1174,77 @@ app.get("/api/menu-items", async (req, res) => {
   }
 });
 
+// Get Featured Menu Items API
+app.get("/api/featured-menu-items", async (req, res) => {
+  try {
+    // Get all vendors with their names and subscription plans
+    const vendors = await usersCollection
+      .find({ role: "vendor" })
+      .project({
+        name: 1,
+        businessName: 1,
+        subscriptionPlan: 1,
+      })
+      .toArray();
+
+    // Create a map for quick vendor lookup
+    const vendorMap = new Map(
+      vendors.map((vendor) => [
+        vendor._id.toString(),
+        {
+          vendorName:
+            vendor.businessName?.trim() || vendor.name || "PizzaHub Restaurant",
+          isPremium: vendor.subscriptionPlan === "premium",
+        },
+      ]),
+    );
+
+    // Retrieve approved and available menu items
+    const menuItems = await menuItemsCollection
+      .find({
+        status: "Approved",
+        isAvailable: true,
+      })
+      .toArray();
+
+    // Add vendor information to each menu item
+    const featuredItems = menuItems
+      .map((item) => {
+        const vendor = vendorMap.get(item.vendorId);
+
+        return {
+          ...item,
+          vendorName: vendor?.vendorName || "PizzaHub Restaurant",
+          isPremium: vendor?.isPremium || false,
+        };
+      })
+      // Put Premium vendors' items first, then newest items
+      .sort((a, b) => {
+        if (a.isPremium !== b.isPremium) {
+          return Number(b.isPremium) - Number(a.isPremium);
+        }
+
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      })
+      // Return up to 6 items
+      .slice(0, 6);
+
+    res.status(200).send({
+      success: true,
+      message: "Featured menu items retrieved successfully.",
+      totalItems: featuredItems.length,
+      menuItems: featuredItems,
+    });
+  } catch (error) {
+    console.error("Get featured menu items error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Something went wrong while retrieving featured menu items.",
+    });
+  }
+});
+
 // Get Single Menu Item (Authenticated)
 app.get("/api/menu-items/:id", verifyToken, async (req, res) => {
   try {
@@ -1207,11 +1297,25 @@ app.post(
       const customerId = req.user.id;
       const customerEmail = req.user.email;
 
-      // Validate required fields
-      if (!menuItemId || !deliveryDate || !deliveryAddress?.trim()) {
+      // Validate required fields and their types
+      if (
+        typeof menuItemId !== "string" ||
+        !menuItemId.trim() ||
+        typeof deliveryDate !== "string" ||
+        typeof deliveryAddress !== "string" ||
+        !deliveryAddress.trim()
+      ) {
         return res.status(400).send({
           success: false,
           message: "Menu item, delivery date, and address are required.",
+        });
+      }
+
+      // Validate optional message
+      if (message !== undefined && typeof message !== "string") {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid order message.",
         });
       }
 
@@ -1223,7 +1327,7 @@ app.post(
         });
       }
 
-      // Validate delivery date
+      // Validate delivery date format
       const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 
       if (!datePattern.test(deliveryDate)) {
@@ -1233,6 +1337,7 @@ app.post(
         });
       }
 
+      // Validate actual calendar date
       const [year, month, day] = deliveryDate.split("-").map(Number);
 
       const selectedDate = new Date(year, month - 1, day);
@@ -1277,7 +1382,7 @@ app.post(
       }
 
       // Prevent ordering own menu item
-      if (menuItem.vendorId === customerId) {
+      if (String(menuItem.vendorId) === String(customerId)) {
         return res.status(403).send({
           success: false,
           message: "You cannot order your own menu item.",
@@ -1406,12 +1511,14 @@ app.patch(
         },
       );
 
+      // Check whether an order was updated
       if (result.matchedCount === 0) {
         const order = await ordersCollection.findOne({
           _id: new ObjectId(id),
           customerId,
         });
 
+        // Order doesn't exist or doesn't belong to this customer
         if (!order) {
           return res.status(404).send({
             success: false,
@@ -1419,6 +1526,7 @@ app.patch(
           });
         }
 
+        // Order exists but is no longer Pending
         return res.status(400).send({
           success: false,
           message: "Only pending orders can be cancelled.",
@@ -1761,6 +1869,67 @@ app.delete(
     }
   },
 );
+
+// Handle unknown API routes
+app.use("/api", (req, res) => {
+  res.status(404).send({
+    success: false,
+    message: "API endpoint not found.",
+  });
+});
+
+// Global Error Handling Middleware
+app.use((error, req, res, next) => {
+  console.error("Global server error:", error);
+
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  // Multer file upload errors
+  if (error instanceof multer.MulterError) {
+    if (error.code === "LIMIT_FILE_SIZE") {
+      return res.status(400).send({
+        success: false,
+        message: "Image size must be less than 5 MB.",
+      });
+    }
+
+    return res.status(400).send({
+      success: false,
+      message: "Image upload failed. Please try again.",
+    });
+  }
+
+  // Invalid image format
+  if (error.message === "Only image files are allowed.") {
+    return res.status(400).send({
+      success: false,
+      message: error.message,
+    });
+  }
+
+  // Invalid JSON request body
+  if (error.type === "entity.parse.failed") {
+    return res.status(400).send({
+      success: false,
+      message: "Invalid JSON request body.",
+    });
+  }
+
+  // Other errors
+  const statusCode = error.statusCode || error.status || 500;
+
+  return res
+    .status(statusCode >= 400 && statusCode < 600 ? statusCode : 500)
+    .send({
+      success: false,
+      message:
+        statusCode >= 500
+          ? "Something went wrong on the server."
+          : error.message || "Request failed.",
+    });
+});
 
 app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
