@@ -675,6 +675,54 @@ app.get(
   },
 );
 
+// Get Admin Profile
+app.get(
+  "/api/admin/profile",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const admin = await usersCollection.findOne(
+        {
+          _id: new ObjectId(req.user.id),
+          role: "admin",
+        },
+        {
+          projection: {
+            name: 1,
+            email: 1,
+            image: 1,
+            role: 1,
+            createdAt: 1,
+          },
+        },
+      );
+
+      if (!admin) {
+        return res.status(404).send({
+          success: false,
+          message: "Admin profile not found.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        profile: {
+          ...admin,
+          _id: admin._id.toString(),
+        },
+      });
+    } catch (error) {
+      console.error("Get Admin Profile Error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to retrieve admin profile.",
+      });
+    }
+  },
+);
+
 // Delete menu by admin
 app.delete(
   "/api/admin/menu-items/:id",
